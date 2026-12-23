@@ -1,0 +1,109 @@
+#!/bin/bash
+# Boot sequence: install Docker -> build/run app -> wait healthy -> claim Elastic IP -> start health watchdog.
+set -uo pipefail
+exec > >(tee -a /var/log/resilientlite-boot.log) 2>&1
+BOOT_EPOCH=$(date +%s)
+log() { echo "[$(date -u +%FT%TZ)] $*"; }
+
+REGION="${region}"
+EIP_ALLOC="${eip_allocation_id}"
+ASG_NAME="${asg_name}"
+
+imds() {
+  local token
+  token=$(curl -sS -X PUT http://169.254.169.254/latest/api/token -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+  curl -sS -H "X-aws-ec2-metadata-token: $token" "http://169.254.169.254/latest/meta-data/$1"
+}
+INSTANCE_ID=$(imds instance-id)
+log "boot start instance=$INSTANCE_ID"
+
+dnf install -y docker
+systemctl enable --now docker
+
+mkdir -p /opt/resilientlite/app
+echo "${app_main_b64}"         | base64 -d > /opt/resilientlite/app/main.py
+echo "${app_requirements_b64}" | base64 -d > /opt/resilientlite/app/requirements.txt
+echo "${app_dockerfile_b64}"   | base64 -d > /opt/resilientlite/app/Dockerfile
+
+docker build -t resilientlite:local /opt/resilientlite/app
+log "image built"
+
+docker run -d --name app --restart unless-stopped -p 80:8000 \
+  -e AWS_REGION="$REGION" \
+  -e TABLE_NAME="${table_name}" \
+  -e BUCKET_NAME="${bucket_name}" \
+  -e CHAOS_TOKEN="${chaos_token}" \
+  -e BOOT_EPOCH="$BOOT_EPOCH" \
+  --log-driver awslogs \
+  --log-opt awslogs-region="$REGION" \
+  --log-opt awslogs-group="${log_group}" \
+  --log-opt tag="$INSTANCE_ID" \
+  resilientlite:local
+
+# Wait for the app to answer locally before taking over the public address.
+READY=0
+for i in $(seq 1 90); do
+  if curl -fsS --max-time 2 http://127.0.0.1/health >/dev/null; then READY=1; break; fi
+  sleep 2
+done
+if [ "$READY" -ne 1 ]; then
+  log "app never became healthy; reporting Unhealthy"
+  aws autoscaling set-instance-health --region "$REGION" --instance-id "$INSTANCE_ID" --health-status Unhealthy --no-should-respect-grace-period
+  exit 1
+fi
+log "app healthy after $(( $(date +%s) - BOOT_EPOCH ))s"
+
+# Claim the Elastic IP (retry: IAM propagation / API throttling).
+ASSOCIATED=0
+for i in $(seq 1 30); do
+  if aws ec2 associate-address --region "$REGION" --allocation-id "$EIP_ALLOC" \
+       --instance-id "$INSTANCE_ID" --allow-reassociation >/dev/null; then
+    ASSOCIATED=1; break
+  fi
+  sleep 5
+done
+if [ "$ASSOCIATED" -ne 1 ]; then
+  log "could not associate EIP; reporting Unhealthy"
+  aws autoscaling set-instance-health --region "$REGION" --instance-id "$INSTANCE_ID" --health-status Unhealthy --no-should-respect-grace-period
+  exit 1
+fi
+log "EIP associated after $(( $(date +%s) - BOOT_EPOCH ))s"
+
+# Application health watchdog: an ASG without an ELB only sees EC2 status checks,
+# so a hung app on a healthy VM would never be replaced. This closes that gap.
+cat > /usr/local/bin/rl-watchdog.sh <<'WD'
+#!/bin/bash
+FAILS=0
+while true; do
+  if curl -fsS --max-time 3 http://127.0.0.1/health >/dev/null; then FAILS=0; else FAILS=$((FAILS+1)); fi
+  if [ "$FAILS" -ge "$THRESHOLD" ]; then
+    echo "[$(date -u +%FT%TZ)] $FAILS consecutive failures; marking Unhealthy"
+    aws autoscaling set-instance-health --region "$REGION" --instance-id "$INSTANCE_ID" --health-status Unhealthy --no-should-respect-grace-period
+    FAILS=0
+    sleep 60
+  fi
+  sleep "$INTERVAL"
+done
+WD
+chmod +x /usr/local/bin/rl-watchdog.sh
+
+cat > /etc/systemd/system/rl-watchdog.service <<UNIT
+[Unit]
+Description=ResilientLite app health watchdog
+After=docker.service
+
+[Service]
+Environment=REGION=$REGION
+Environment=INSTANCE_ID=$INSTANCE_ID
+Environment=THRESHOLD=${watchdog_failure_threshold}
+Environment=INTERVAL=${watchdog_interval}
+ExecStart=/usr/local/bin/rl-watchdog.sh
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now rl-watchdog.service
+log "boot complete in $(( $(date +%s) - BOOT_EPOCH ))s"

@@ -1,0 +1,16 @@
+.terraform/
+*.tfstate*
+*.tfvars
+results.csv
+/results/
+__pycache__/
+/plans/
+*.tfplan
+tfplan
+.terraform.lock.hcl
+.terraform.tfstate.lock.info
+.DS_Store
+.env
+.env.*
+.venv/
+.aws/

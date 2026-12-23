@@ -1,0 +1,19 @@
+# Deliberate trade-offs for a cost-minimised lab. Revisit each before any production use.
+directory: [terraform]
+framework: [terraform]
+skip-check:
+  - CKV_AWS_88    # public IP required: Elastic IP is the endpoint (no ALB/NAT by design)
+  - CKV_AWS_130   # same reason: instances need a public IP to bootstrap before the EIP attaches
+  - CKV_AWS_260   # port 80 open to the world; narrow via var.allowed_http_cidrs
+  - CKV_AWS_341   # hop limit 2 so the container can reach IMDSv2 (IMDSv2 itself is enforced)
+  - CKV_AWS_394   # AZ data source: we slice to exactly 2 AZs
+  - CKV_AWS_119   # AWS-owned key; a CMK adds ~$1/month per key
+  - CKV_AWS_158   # same: no CMK for log encryption (cost)
+  - CKV_AWS_338   # 7-day log retention is a cost control
+  - CKV_AWS_145   # SSE-S3 instead of KMS (cost)
+  - CKV_AWS_18    # no S3 access logging (cost, lab data)
+  - CKV_AWS_144   # no cross-region replication (cost)
+  - CKV2_AWS_62   # no S3 event notifications needed
+  - CKV2_AWS_61   # no lifecycle rules needed for lab data
+  - CKV2_AWS_11   # no VPC flow logs (cost)
+  - CKV2_AWS_19   # false positive: the EIP is attached at runtime by the instance, not by Terraform
